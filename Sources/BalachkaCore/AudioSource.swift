@@ -21,10 +21,14 @@ public protocol AudioSource: AnyObject, Sendable {
     /// Chooses the device to capture from by its UID; nil follows the system's default input. Takes effect
     /// with the next `prepare` or `start`. Sources that are not a microphone ignore it.
     func selectInput(uid: String?)
+    /// Has `handler` called, from any thread, whenever calling `prepare` again would make the next `start`
+    /// faster: the device to capture from has changed, say. Sources with nothing to prepare ignore it.
+    func onNeedsPreparing(_ handler: @escaping @Sendable () -> Void)
 }
 
 extension AudioSource {
     public func selectInput(uid: String?) {}
+    public func onNeedsPreparing(_ handler: @escaping @Sendable () -> Void) {}
 }
 
 /// A level value shared between the audio thread and the UI without locking.

@@ -188,6 +188,23 @@ import Testing
         #expect(AudioInputDevices.resolve(preferredUID: "no-such-device") == AudioInputDevices.systemDefault)
         #expect(AudioInputDevices.resolve(preferredUID: nil) == AudioInputDevices.systemDefault)
     }
+
+    /// Choosing the very microphone that is the system's default is still something else to record: an
+    /// engine built to follow the default would wander off with it when the default changes.
+    @Test func aChosenMicrophoneIsNotTheSameTargetAsTheDefault() {
+        let followed = CaptureTarget.wanted(preferredUID: nil)
+        #expect(!followed.target.chosen)
+        #expect(followed.device == AudioInputDevices.systemDefault)
+        // A microphone that is not connected: the default is recorded, and it does not count as chosen.
+        #expect(CaptureTarget.wanted(preferredUID: "no-such-device").target == followed.target)
+
+        guard let system = AudioInputDevices.systemDefault else { return }
+        let chosen = CaptureTarget.wanted(preferredUID: system.uid)
+        #expect(chosen.target.chosen)
+        #expect(chosen.device == system)
+        #expect(chosen.target.device == followed.target.device)
+        #expect(chosen.target != followed.target)
+    }
 }
 
 @Suite struct RingBufferTests {

@@ -56,6 +56,40 @@ final class EventLog: Sendable {
     }
 }
 
+/// A source with no audio that counts how often it is prepared, and can ask to be prepared the way a
+/// microphone does when the device it records from has changed.
+final class CountingSource: AudioSource, @unchecked Sendable {
+    let output = RingBuffer(minimumCapacity: 1 << 10)
+    var level: Float { 0 }
+    var inputDescription: String { "nothing" }
+
+    private let prepared = Atomic<Int>(0)
+    private let handler = Mutex<(@Sendable () -> Void)?>(nil)
+
+    var preparations: Int { prepared.load(ordering: .relaxed) }
+
+    func prepare() { prepared.add(1, ordering: .relaxed) }
+    func start() throws -> Double { 16_000 }
+    func stop() {}
+
+    func onNeedsPreparing(_ handler: @escaping @Sendable () -> Void) {
+        self.handler.withLock { $0 = handler }
+    }
+
+    func ask() {
+        handler.withLock { $0 }?()
+    }
+
+    func waitForPreparations(_ count: Int, timeout: TimeInterval = 5) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if preparations >= count { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return preparations >= count
+    }
+}
+
 @Suite(.enabled(if: Fixtures.available), .serialized)
 struct EngineTests {
     private func makeEngine(sample: String, log: EventLog) throws -> (DictationEngine, AudioClip) {
@@ -261,5 +295,30 @@ struct EngineTests {
         // A take that begins quietly is given to the recogniser as it is.
         #expect(log.statistics(of: generation)?.leadIn == 0)
         #expect(log.statistics(of: generation)?.firstTextAfter == nil)
+    }
+
+    @Test func aSourceIsPreparedWhenItAsksButNotDuringATake() async throws {
+        let log = EventLog()
+        let source = CountingSource()
+        let engine = DictationEngine(
+            configuration: .init(recognizer: Fixtures.recognizer, vad: Fixtures.vad),
+            audio: source,
+            onEvent: { log.record($0) })
+        // Once when the engine is created.
+        #expect(await source.waitForPreparations(1))
+
+        source.ask()
+        #expect(await source.waitForPreparations(2))
+
+        // While a take is running the source is left alone: preparing could replace what is recording.
+        let generation = engine.begin(options: SessionOptions(mode: .uk))
+        source.ask()
+        engine.cancel(generation)
+        _ = await log.waitForEnd(of: generation)
+        #expect(source.preparations == 2)
+
+        // After the take it is prepared again as soon as it asks.
+        source.ask()
+        #expect(await source.waitForPreparations(3))
     }
 }

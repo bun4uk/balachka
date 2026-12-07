@@ -90,6 +90,9 @@ public final class DictationEngine: @unchecked Sendable {
         worker.stackSize = 4 << 20
         worker.start()
 
+        // Whatever the source has to redo (a new engine for another device, say) is done between
+        // dictations, not when the hotkey goes down.
+        audio.onNeedsPreparing { [weak self] in self?.prepareAudio() }
         audioQueue.async { audio.prepare() }
     }
 
