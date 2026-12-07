@@ -1,0 +1,2 @@
+/* Shown by macOS when it asks for microphone access. */
+"NSMicrophoneUsageDescription" = "Balachka listens to the microphone only while you hold the hotkey, and recognises speech on this Mac. No audio is sent anywhere.";

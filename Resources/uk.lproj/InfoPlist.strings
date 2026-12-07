@@ -1,0 +1,2 @@
+/* Shown by macOS when it asks for microphone access. */
+"NSMicrophoneUsageDescription" = "Balachka слухає мікрофон, лише поки ви утримуєте hotkey, і розпізнає мовлення на цьому Mac. Аудіо нікуди не надсилається.";
