@@ -4,6 +4,9 @@
 
 Локальна диктувалка для macOS: утримуєте hotkey, говорите українською або англійською, бачите текст у маленькому віконці, правите його й копіюєте. Розпізнавання працює повністю на вашому Mac через [tinyasr](https://github.com/dkaraush/tinyasr) — аудіо нікуди не надсилається, інтернет не потрібен.
 
+<img width="1342" height="418" alt="telegram-cloud-photo-size-2-5238034856443325999-w" src="https://github.com/user-attachments/assets/91e8a32c-498c-4f44-becf-a345c034db31" />
+
+
 *A local push-to-talk dictation utility for macOS (Ukrainian and English). Speech recognition runs on-device with [tinyasr](https://github.com/dkaraush/tinyasr); nothing leaves the machine.*
 
 ## Як це працює
