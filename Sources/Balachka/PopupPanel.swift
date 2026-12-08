@@ -12,7 +12,9 @@ final class PopupPanel: NSPanel, NSTextViewDelegate {
     }
 
     var onCancel: (() -> Void)?
-    /// ⌘↩ or the Copy button.
+    /// ⌘↩: the text is done with. It is copied and, where Balachka may, pasted where the user was typing.
+    var onCommit: (() -> Void)?
+    /// The Copy button: to the clipboard and nowhere else.
     var onCopy: (() -> Void)?
     /// The button shown with a message.
     var onAction: (() -> Void)?
@@ -20,8 +22,20 @@ final class PopupPanel: NSPanel, NSTextViewDelegate {
 
     private(set) var mode: Mode = .editing
 
-    private var previousApp: NSRunningApplication?
+    /// The app ⌘↩ will paste into, named in the hint under the text; nil while ⌘↩ only copies.
+    var pasteTargetName: String? {
+        didSet {
+            guard pasteTargetName != oldValue, mode == .editing else { return }
+            localizeMode()
+            relayout()
+        }
+    }
+
+    /// The app that was in front when the popup opened.
+    private(set) var previousApp: NSRunningApplication?
     private var activatedFallback = false
+    /// ⌘↩ has been pressed and the text is on its way out: until the popup closes nothing can change it.
+    private var isFrozen = false
 
     @MainActor private enum Metrics {
         static let width: CGFloat = 540
@@ -110,6 +124,27 @@ final class PopupPanel: NSPanel, NSTextViewDelegate {
         }
         activatedFallback = false
         previousApp = nil
+        isFrozen = false
+    }
+
+    /// Stops the editor taking keys, between ⌘↩ and the popup closing. Esc still gets through.
+    func freeze() {
+        isFrozen = true
+        textView.isEditable = false
+        makeFirstResponder(nil)
+    }
+
+    /// Back to editing after `freeze`, when the popup stays open after all.
+    func thaw() {
+        guard isFrozen else { return }
+        isFrozen = false
+        textView.isEditable = mode == .editing
+        if mode == .editing { makeFirstResponder(textView) }
+    }
+
+    /// Clicks the Copy button, for the self-test.
+    func pressCopyButton() {
+        actionButton.performClick(nil)
     }
 
     /// Dictation started: `prefix` is the text already there, shown unchanged in front of the new words.
@@ -184,11 +219,12 @@ final class PopupPanel: NSPanel, NSTextViewDelegate {
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 {  // Esc, when the text view is not first responder
             onCancel?()
-        } else if mode == .editing {
+        } else if mode == .editing, !isFrozen {
             super.keyDown(with: event)
         }
         // While listening there is nothing to type into: a stray key is dropped rather than answered
-        // with the system beep, which would end up in the recording.
+        // with the system beep, which would end up in the recording. The same after ⌘↩, when ↩ may
+        // still be down and repeating.
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -209,9 +245,11 @@ final class PopupPanel: NSPanel, NSTextViewDelegate {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown else { return super.performKeyEquivalent(with: event) }
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        // After ⌘↩ the keys may still be down: their repeats, and any other shortcut, are swallowed.
+        if isFrozen { return true }
 
         if flags == .command, event.keyCode == 36 || event.keyCode == 76 {  // ⌘↩
-            onCopy?()
+            if !event.isARepeat { onCommit?() }
             return true
         }
         guard flags == .command || flags == [.command, .shift] else {
@@ -342,8 +380,8 @@ final class PopupPanel: NSPanel, NSTextViewDelegate {
         case .editing:
             placeholder.stringValue = ""
             actionButton.title = Strings.copy
-            actionButton.toolTip = Strings.copyToolTip
-            hint.stringValue = Strings.hintEditing
+            actionButton.toolTip = pasteTargetName == nil ? Strings.copyToolTip : Strings.copyOnlyToolTip
+            hint.stringValue = pasteTargetName.map(Strings.hintEditingPaste) ?? Strings.hintEditing
         case .message:
             placeholder.stringValue = ""
             actionButton.toolTip = nil
@@ -353,6 +391,7 @@ final class PopupPanel: NSPanel, NSTextViewDelegate {
 
     private func apply(mode: Mode) {
         self.mode = mode
+        isFrozen = false
         let editing = mode == .editing
         textView.isEditable = editing
         textView.isSelectable = editing || mode == .message

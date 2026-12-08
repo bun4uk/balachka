@@ -31,8 +31,9 @@ test: build/TinyASR.xcframework build/samples/uk.wav
 	swift test
 
 # Runs the built app against a recording instead of the microphone and checks the popup end to end:
-# live text, editing shortcuts, copy, cancel. The popup appears on screen for about twenty seconds.
-# Not covered: the real hotkey, the microphone and keyboard focus, which need a person at the keyboard.
+# live text, editing shortcuts, copy, paste (into a stand-in, not a real app), cancel. The popup appears on
+# screen for about forty seconds. Not covered: the real hotkey, the microphone, keyboard focus and pasting
+# into another app, which need a person at the keyboard.
 verify: app build/samples/uk.wav
 	$(APP)/Contents/MacOS/Balachka --simulate-audio build/samples/uk.wav --auto-dictate 0 --self-test --verbose
 

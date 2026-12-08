@@ -40,9 +40,17 @@ enum Strings {
     }
     static var hintFinalizing: String { pick("Завершую…", "Finishing…") }
     static var hintEditing: String { pick("⌘↩ — копіювати · Esc — закрити", "⌘↩ to copy · Esc to close") }
+    /// The editing hint when ⌘↩ will paste into `app`.
+    static func hintEditingPaste(_ app: String) -> String {
+        // A long name must not push the rest of the line out of sight.
+        let name = app.count > 24 ? String(app.prefix(23)) + "…" : app
+        return pick("⌘↩ — вставити в \(name) · Esc — закрити", "⌘↩ to paste into \(name) · Esc to close")
+    }
     static var hintMessage: String { pick("Esc — закрити", "Esc to close") }
     static var copy: String { pick("Копіювати", "Copy") }
     static var copyToolTip: String { pick("Копіювати й закрити (⌘↩)", "Copy and close (⌘↩)") }
+    /// The Copy button's tooltip while ⌘↩ pastes: the button does not.
+    static var copyOnlyToolTip: String { pick("Лише копіювати й закрити", "Copy only and close") }
     static var close: String { pick("Закрити", "Close") }
     static var closeToolTip: String { pick("Закрити (Esc)", "Close (Esc)") }
 
@@ -86,6 +94,10 @@ enum Strings {
     }
     static var interfaceLanguage: String { pick("Мова інтерфейсу", "Interface language") }
     static var changeHotKey: String { pick("Змінити hotkey…", "Change hotkey…") }
+    static var pasteIntoActiveApp: String { pick("Вставляти в активний застосунок", "Paste into the active app") }
+    static var allowPasting: String {
+        pick("Дозволити вставку в Системних параметрах…", "Allow pasting in System Settings…")
+    }
     static var launchAtLogin: String { pick("Запускати при вході в систему", "Launch at login") }
     static var quit: String { pick("Вийти з Balachka", "Quit Balachka") }
     static var launchAtLoginFailed: String {

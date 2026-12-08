@@ -16,6 +16,14 @@ final class Settings {
         static let microphoneUID = "microphoneUID"
         static let microphoneName = "microphoneName"
         static let interfaceLanguage = "interfaceLanguage"
+        static let pastesIntoActiveApp = "pastesIntoActiveApp"
+    }
+
+    /// Whether ⌘↩ also pastes the text into the app the user was typing in. Off until asked for: it needs
+    /// the Accessibility permission, which dictating alone does not.
+    var pastesIntoActiveApp: Bool {
+        get { defaults.bool(forKey: Key.pastesIntoActiveApp) }
+        set { defaults.set(newValue, forKey: Key.pastesIntoActiveApp) }
     }
 
     var languageMode: LanguageMode {

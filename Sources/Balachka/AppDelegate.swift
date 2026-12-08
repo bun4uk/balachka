@@ -43,6 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case recording(Int)
         case finalizing(Int)
         case editing
+        /// ⌘↩ has been pressed and the text is about to be pasted; the popup is open until ↩ comes up.
+        case inserting
         case message
     }
 
@@ -61,7 +63,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var modelError: String?
     /// The text in front of the words being dictated (what was in the editor, plus a separator).
     private var prefix = ""
-    private var copyWhenFinished = false
+    /// ⌘↩ arrived while the last words were still being recognised.
+    private var commitWhenFinished = false
+    /// Never real in a run without a person: such a run must not type into whatever is in front.
+    private lazy var insertion: Insertion =
+        options.selfTest || options.simulatedAudio != nil ? .off : .live(settings)
+    /// What the app in front last said about its keyboard focus. It is asked in the background: an app's
+    /// first answer takes tens of milliseconds, and neither the popup nor ⌘↩ waits for it. (Apps answer the
+    /// same whether or not the popup has the keyboard, so the question need not come before the popup.)
+    /// Forgotten when the popup loses the keyboard: the user has clicked somewhere else.
+    private var focus: (pid: pid_t, probe: FocusProbe)?
+    private var focusAskedOf: pid_t?
+    private var focusSerial = 0
+    private let focusQueue = DispatchQueue(label: "app.balachka.focus", qos: .userInitiated)
+    private var insertionSerial = 0
     private var levelTimer: Timer?
 
     private var pressedAt = 0.0
@@ -77,6 +92,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The self-test presses the "hotkey" itself; it must not take the real one from a running Balachka.
         if !options.selfTest { registerHotKey(settings.hotKey) }
         refreshStatus()
+        log("pasting into the active app: " + (!settings.pastesIntoActiveApp ? "off"
+            : Accessibility.isGranted ? "on" : "on, but the Accessibility permission is missing"))
+        if settings.pastesIntoActiveApp, !Accessibility.isGranted, !options.selfTest, options.simulatedAudio == nil {
+            // Switched on earlier, and the permission is gone (a new build, or taken back in System
+            // Settings): say so now rather than let ⌘↩ quietly stop pasting.
+            Accessibility.ask()
+        }
 
         if options.simulatedAudio == nil, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             // Ask now, so the first dictation is not interrupted by the system prompt.
@@ -98,8 +120,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.languageMode = settings.languageMode
         panel.onLanguageChange = { [weak self] mode in self?.setLanguage(mode) }
         panel.onCancel = { [weak self] in self?.cancel() }
+        panel.onCommit = { [weak self] in self?.commit() }
         panel.onCopy = { [weak self] in self?.copyAndClose() }
         panel.onAction = { [weak self] in self?.openMicrophoneSettings() }
+
+        // Where ⌘↩ would paste depends on which app is in front, and that changes when the user clicks around.
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification, object: panel, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.forgetFocus() }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: panel, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.askFocus()
+                self?.refreshPasteHint()
+            }
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshPasteHint() }
+        }
     }
 
     private func configureStatusMenu() {
@@ -109,6 +152,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusMenu.onMicrophoneChange = { [weak self] device in self?.setMicrophone(device) }
         statusMenu.onInterfaceLanguageChange = { [weak self] language in self?.setInterfaceLanguage(language) }
         statusMenu.onChangeHotKey = { [weak self] in self?.changeHotKey() }
+        statusMenu.pastesIntoActiveApp = settings.pastesIntoActiveApp
+        statusMenu.onPasteChange = { [weak self] on in self?.setPasting(on) }
+        statusMenu.onAllowPasting = { Accessibility.openSettings() }
     }
 
     private func startEngine() {
@@ -195,6 +241,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .recording, .finalizing:
             // Pressed again before the previous take was final: picked up in `finished`.
             return
+        case .inserting:
+            return
         case .idle, .message:
             startDictation(continuing: "")
         case .editing:
@@ -213,7 +261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let engine else { return }
         pressedAt = now()
         sawFirstText = false
-        copyWhenFinished = false
+        commitWhenFinished = false
 
         if let modelError {
             show(message: Strings.modelLoadFailed(modelError))
@@ -243,6 +291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             lowCPU: ProcessInfo.processInfo.isLowPowerModeEnabled))
         state = .recording(generation)
 
+        if !panel.isVisible { askFocus() }
         panel.beginRecording(prefix: prefix)
         panel.present()
         log(String(format: "panel shown %.1f ms after the hotkey (key window: %@)",
@@ -352,8 +401,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             state = .editing
             panel.beginEditing(text: text)
-            if copyWhenFinished {
-                copyAndClose()
+            refreshPasteHint()
+            if commitWhenFinished {
+                commit()
                 return
             }
         }
@@ -370,27 +420,167 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         close()
     }
 
+    /// The Copy button: to the clipboard and nowhere else.
     private func copyAndClose() {
-        switch state {
-        case .editing:
-            pasteboard.clearContents()
-            pasteboard.setString(panel.text, forType: .string)
-            log("copied \(panel.text.count) characters")
-            close()
-        case .finalizing:
-            copyWhenFinished = true
-        default:
-            break
-        }
+        guard state == .editing else { return }
+        copyText()
+        close()
+    }
+
+    private func copyText() {
+        pasteboard.clearContents()
+        pasteboard.setString(panel.text, forType: .string)
+        log("copied \(panel.text.count) characters")
     }
 
     private func close() {
         state = .idle
         prefix = ""
-        copyWhenFinished = false
+        commitWhenFinished = false
+        forgetFocus()
         statusMenu.isRecording = false
         stopLevelTimer()
+        panel.pasteTargetName = nil
         panel.dismiss()
+    }
+
+    // MARK: - Pasting into the app the user was in
+
+    /// How long ⌘↩ may stay down before Balachka gives up on pasting.
+    private static let longestHold = 3.0
+    /// How long the app the user was in may take to be in front again once the popup has closed.
+    private static let longestReturn = 0.5
+    /// The pause between that app having the keyboard back and ⌘V, for it to settle its focus.
+    private static let settleTime = 0.05
+
+    private func setPasting(_ on: Bool) {
+        settings.pastesIntoActiveApp = on
+        statusMenu.pastesIntoActiveApp = on
+        log("pasting into the active app: " + (!on ? "off"
+            : Accessibility.isGranted ? "on" : "on, asking for the Accessibility permission"))
+        if on, !Accessibility.isGranted { Accessibility.ask() }
+        refreshPasteHint()
+    }
+
+    /// The app the keyboard goes back to when the popup closes, if Balachka may paste at all.
+    private func currentTarget() -> InsertionTarget? {
+        guard insertion.isAllowed() else { return nil }
+        // Balachka itself is in front only when the popup could not get the keyboard any other way.
+        return insertion.frontmost() ?? InsertionTarget(panel.previousApp)
+    }
+
+    /// Asks the app in front where its keyboard focus is, unless it has been asked already.
+    private func askFocus() {
+        guard let target = currentTarget(), focusAskedOf != target.pid else { return }
+        focusAskedOf = target.pid
+        focus = nil
+        focusSerial += 1
+        let serial = focusSerial
+        let ask = insertion.focus
+        focusQueue.async { [weak self] in
+            let probe = ask(target)
+            DispatchQueue.main.async {
+                guard let self, serial == self.focusSerial else { return }
+                self.focus = (target.pid, probe)
+                self.log("focus: \(target.name), \(probe.summary)")
+                self.refreshPasteHint()
+            }
+        }
+    }
+
+    private func forgetFocus() {
+        focus = nil
+        focusAskedOf = nil
+        focusSerial += 1
+    }
+
+    /// The app ⌘↩ would paste into right now, or nil when it only copies. An app that has not answered
+    /// yet, or has answered nothing clear, is pasted into.
+    private func pasteTarget() -> InsertionTarget? {
+        guard let target = currentTarget() else { return nil }
+        if let focus, focus.pid == target.pid, !InsertionRule.pastes(focus.probe.verdict) { return nil }
+        return target
+    }
+
+    private func refreshPasteHint() {
+        panel.pasteTargetName = state == .editing ? pasteTarget()?.name : nil
+    }
+
+    /// ⌘↩: the text goes to the clipboard and, where Balachka may paste, into the app the user was typing in.
+    private func commit() {
+        switch state {
+        case .editing:
+            guard !panel.text.isEmpty, let target = pasteTarget() else {
+                if let focus, !InsertionRule.pastes(focus.probe.verdict) {
+                    log("not pasting: the keyboard in the app in front is on something that takes no text")
+                }
+                copyAndClose()
+                return
+            }
+            let pressed = now()
+            copyText()
+            state = .inserting
+            panel.freeze()
+            insertionSerial += 1
+            awaitRelease(serial: insertionSerial, target: target, since: pressed)
+        case .finalizing:
+            commitWhenFinished = true
+        default:
+            break
+        }
+    }
+
+    /// Waits for ↩ to come up before the popup closes. A key that is still down goes on repeating into the
+    /// app the keyboard returns to, and ⌘↩ there usually means "send".
+    private func awaitRelease(serial: Int, target: InsertionTarget, since pressed: Double) {
+        guard serial == insertionSerial, state == .inserting else { return }  // Esc got there first
+        let held = now() - pressed
+        if insertion.returnIsDown() {
+            guard held < Self.longestHold else {
+                log(String(format: "not pasted: ↩ was still down after %.0f s; the text is on the clipboard", held))
+                state = .editing
+                panel.thaw()
+                return
+            }
+            after(0.005) { [weak self] in self?.awaitRelease(serial: serial, target: target, since: pressed) }
+            return
+        }
+        close()
+        paste(into: target, held: held, closedAt: now(), frontSince: nil)
+    }
+
+    /// Presses ⌘V once the keyboard is back with `target`.
+    private func paste(into target: InsertionTarget, held: Double, closedAt: Double, frontSince: Double?) {
+        // A dictation that began in the meantime has the popup, and with it the keyboard, back.
+        guard state == .idle, !panel.isVisible else {
+            log("not pasted: a new dictation began; the text is on the clipboard")
+            return
+        }
+        let time = now()
+        guard insertion.frontmost()?.pid == target.pid else {
+            guard time - closedAt < Self.longestReturn else {
+                log("not pasted: \(target.name) did not come back to the front; the text is on the clipboard")
+                return
+            }
+            after(0.01) { [weak self] in
+                self?.paste(into: target, held: held, closedAt: closedAt, frontSince: nil)
+            }
+            return
+        }
+        let since = frontSince ?? time
+        let remaining = Self.settleTime - (time - since)
+        guard remaining <= 0 else {
+            after(remaining) { [weak self] in
+                self?.paste(into: target, held: held, closedAt: closedAt, frontSince: since)
+            }
+            return
+        }
+        if insertion.paste() {
+            log(String(format: "pasted into %@: ↩ held %.0f ms, ⌘V %.0f ms after the popup closed",
+                       target.name, held * 1000, (time - closedAt) * 1000))
+        } else {
+            log("not pasted: the key press could not be made; the text is on the clipboard")
+        }
     }
 
     private func show(message: String, actionTitle: String? = nil) {
@@ -536,6 +726,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ? ["Мікрофон", "Мова інтерфейсу", "✓ Українська", "Вийти з Balachka"]
                 : ["Microphone", "Interface language", "✓ English", "Quit Balachka"]
             check(expected.allSatisfy(menu.contains), "the menu is in \(language.nativeName)")
+            // Ticked or not, as the user left it.
+            check(menu.contains { $0.hasSuffix(Strings.pasteIntoActiveApp) }, "the menu has the switch for pasting")
             check(panel.hintText == (language == .uk ? "⌘↩ — копіювати · Esc — закрити" : "⌘↩ to copy · Esc to close"),
                   "the popup is in \(language.nativeName)")
         }
@@ -569,6 +761,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         check(pasteboard.string(forType: .string) == continued, "⌘↩ copies the text")
         check(!panel.isVisible && state == .idle, "⌘↩ closes the popup")
 
+        // Pasting into the app the user was in, with stand-ins for that app and for the keyboard.
+        let standIn = PasteStandIn()
+        insertion = standIn.insertion
+        func dictate() async -> String {
+            hotKeyPressed()
+            await pause(3.5)
+            hotKeyReleased()
+            await waitForEditing()
+            return panel.text
+        }
+
+        var taken = await dictate()
+        check(state == .editing && !taken.isEmpty, "another take, with pasting switched on")
+        check(panel.hintText == Strings.hintEditingPaste(standIn.appName), "the hint says where ⌘↩ pastes: \(panel.hintText)")
+        panel.pressCopyButton()
+        await pause(0.2)
+        check(pasteboard.string(forType: .string) == taken && !panel.isVisible, "the Copy button copies and closes")
+        check(standIn.pastes == 0, "the Copy button pastes nothing")
+
+        taken = await dictate()
+        pasteboard.clearContents()
+        standIn.returnIsDown = true
+        await press(36, "\r", .command)
+        await pause(0.2)
+        check(pasteboard.string(forType: .string) == taken, "⌘↩ copies at once")
+        check(panel.isVisible && standIn.pastes == 0, "nothing is pasted while ↩ is down")
+        await press(36, "\r", .command)
+        await press(18, "!", .shift)
+        check(panel.text == taken && standIn.pastes == 0, "meanwhile the popup takes no keys")
+        standIn.returnIsDown = false
+        await pause(0.3)
+        check(!panel.isVisible && state == .idle, "letting go of ↩ closes the popup")
+        check(standIn.pastes == 1, "and the text is pasted once")
+
+        standIn.focused = FocusedElement(role: "AXButton")
+        taken = await dictate()
+        check(panel.hintText == Strings.hintEditing, "with the other app's focus on a button, the hint says ⌘↩ copies")
+        await press(36, "\r", .command)
+        await pause(0.3)
+        check(pasteboard.string(forType: .string) == taken && !panel.isVisible, "and ⌘↩ copies and closes")
+        check(standIn.pastes == 1, "without pasting")
+        insertion = .off
+
         hotKeyPressed()
         await pause(1.0)
         check(panel.isVisible && state == .recording(activeGeneration ?? -1), "the hotkey opens the popup again")
@@ -577,7 +812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotKeyReleased()
         await pause(0.6)
         check(!panel.isVisible && state == .idle, "nothing reopens after a cancelled take")
-        check(pasteboard.string(forType: .string) == continued, "a cancelled take copies nothing")
+        check(pasteboard.string(forType: .string) == taken, "a cancelled take copies nothing")
 
         pasteboard.clearContents()
         FileHandle.standardError.write(Data("[self-test] \(failures == 0 ? "passed" : "\(failures) check(s) failed")\n".utf8))
